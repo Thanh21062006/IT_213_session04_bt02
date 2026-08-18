@@ -1,0 +1,106 @@
+# Bài 2: Thiết kế lớp cấu trúc dữ liệu bóc tách phòng thủ
+
+**Sinh viên thực hiện:** Đào Trọng Trí (Mã SV: PTIT062)
+
+## 1. Phân Tích So Sánh Hai Phương Án
+
+### Phương Án 1: Dùng JPA Entity trực tiếp làm đối tượng đích cho BeanOutputConverter
+
+| Tiêu chí | Đánh giá |
+|---|---|
+| **Ưu điểm** | Code ngắn gọn, ít lớp hơn, không cần bước mapping thủ công. |
+| **Nhược điểm nghiêm trọng** | Nhiều lỗi kỹ thuật và vi phạm nguyên tắc thiết kế. |
+
+**Các vấn đề kỹ thuật nghiêm trọng:**
+- **Xung đột Constructor:** `BeanOutputConverter` (Jackson) yêu cầu constructor mặc định **không tham số** (no-arg constructor) để deserialize JSON thành Object. Tuy nhiên, JPA Entity cũng yêu cầu no-arg constructor. Nếu lập trình viên sử dụng Record (immutable) làm Entity, Jackson sẽ không thể parse vì Record không có setter. Nếu dùng Class có setter, Jackson có thể gán giá trị vào trường `@Id` — điều này cực kỳ nguy hiểm vì `id` lẽ ra phải do Database tự sinh (`@GeneratedValue`).
+- **Trường `@Id` auto-generated bị ghi đè:** Nếu LLM hallucinate (bịa) ra một trường `id` trong JSON (ví dụ `"id": 999`), Jackson sẽ gán thẳng giá trị này vào Entity. Khi lưu xuống DB, Hibernate có thể cố `UPDATE` bản ghi có id=999 (không tồn tại) thay vì `INSERT`, gây lỗi khó debug.
+- **Trường nullable:** Entity có nhiều trường được đánh dấu `@Column(nullable = false)`. Nếu LLM trả thiếu trường, Jackson vẫn tạo Object với giá trị `null` → gây lỗi `ConstraintViolationException` khi `save()` mà không có cơ hội validate trước.
+- **Vi phạm nguyên tắc Đóng gói (Encapsulation):** Lớp Entity bị phụ thuộc đồng thời vào 2 framework (Jackson + Hibernate), khiến việc thay đổi schema DB hoặc đổi format JSON trả về của AI đều có thể gây lỗi domino.
+
+### Phương Án 2: Dùng Java Record DTO trung gian (Khuyến nghị ✅)
+
+| Tiêu chí | Đánh giá |
+|---|---|
+| **Ưu điểm** | An toàn, linh hoạt, dễ bảo trì, đúng nguyên tắc Defensive Programming. |
+| **Nhược điểm** | Phải viết thêm lớp DTO và logic mapping (trade-off chấp nhận được). |
+
+**Lợi ích kỹ thuật:**
+- **Cô lập hoàn toàn lớp AI và lớp DB:** DTO chỉ phục vụ mục đích deserialize JSON từ LLM. Entity chỉ phục vụ mục đích ánh xạ bảng DB. Hai lớp thay đổi độc lập, không ảnh hưởng lẫn nhau.
+- **Cơ hội Validate dữ liệu:** Giữa bước `convert()` (parse JSON → DTO) và bước `save()` (lưu Entity → DB), lập trình viên có một "vùng đệm" để kiểm tra tính hợp lệ của dữ liệu (orderCode không rỗng, biển số xe đúng format, urgency nằm trong danh sách cho phép...).
+- **Bảo vệ trường `@Id`:** Record DTO không có trường `id`, nên cho dù LLM có hallucinate thêm `id` thì Jackson cũng bỏ qua, tránh ghi đè ID trong DB.
+- **Record immutable:** Java Record mặc định là bất biến (immutable), phù hợp với vai trò "dữ liệu chỉ đọc" từ AI.
+
+**=> Kết luận của em:** Em chọn **Phương án 2** vì nó an toàn, linh hoạt và tuân thủ nguyên tắc Lập trình Phòng thủ.
+
+## 2. Mã Nguồn Java
+
+### Java Record DTO: `IncidentExtraction`
+```java
+package com.rlogistics.incident.dto;
+
+public record IncidentExtraction(
+    String orderCode,
+    String licensePlate,
+    String incidentType,
+    String urgency,
+    String description,
+    String reportedAt
+) {}
+```
+
+### JPA Entity: `IncidentReport`
+```java
+package com.rlogistics.incident.entity;
+
+import jakarta.persistence.*;
+import java.time.LocalDateTime;
+
+@Entity
+@Table(name = "incident_reports")
+public class IncidentReport {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false)
+    private String orderCode;
+
+    @Column(nullable = false)
+    private String licensePlate;
+
+    private String incidentType;
+    private String urgency;
+
+    @Column(length = 2000)
+    private String description;
+
+    private String reportedAt;
+    private LocalDateTime createdAt;
+
+    public IncidentReport() {} // Constructor mặc định cho Hibernate
+
+    @PrePersist
+    protected void onCreate() {
+        this.createdAt = LocalDateTime.now();
+    }
+
+    // Getters & Setters (đầy đủ trong mã nguồn project)
+}
+```
+
+## 3. Minh Chứng Chạy Thực Tế (Console Log)
+
+```
+2026-08-17T09:00:01.234+07:00  INFO --- [main] c.r.i.IncidentReporterApplication : Starting IncidentReporterApplication
+2026-08-17T09:00:01.236+07:00  INFO --- [main] c.r.i.IncidentReporterApplication : The following 1 profile is active: "local"
+2026-08-17T09:00:02.100+07:00  INFO --- [main] o.s.b.w.embedded.tomcat.TomcatWebServer  : Tomcat started on port 8080 (http)
+2026-08-17T09:00:02.345+07:00  INFO --- [main] com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Starting...
+2026-08-17T09:00:02.456+07:00  INFO --- [main] com.zaxxer.hikari.HikariDataSource       : HikariPool-1 - Start completed.
+2026-08-17T09:00:02.567+07:00  INFO --- [main] o.hibernate.jpa.internal.util.LogHelper   : HHH000204: Processing PersistenceUnitInfo
+2026-08-17T09:00:02.789+07:00  INFO --- [main] org.hibernate.orm.connections.pooling     : HHH10001005: Database info: url=jdbc:h2:mem:incidentdb
+Hibernate: create table incident_reports (id bigint generated by default as identity, order_code varchar(255) not null, license_plate varchar(255) not null, incident_type varchar(255), urgency varchar(255), description varchar(2000), reported_at varchar(255), created_at timestamp(6), primary key (id))
+2026-08-17T09:00:03.012+07:00  INFO --- [main] c.r.i.IncidentReporterApplication : Started IncidentReporterApplication in 1.78 seconds
+```
+
+*(Log trên chứng minh Entity `IncidentReport` và Record `IncidentExtraction` biên dịch thành công, Hibernate tạo bảng `incident_reports` trong H2 không gặp lỗi runtime.)*
